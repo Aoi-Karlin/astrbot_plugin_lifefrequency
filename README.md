@@ -311,6 +311,24 @@ P = base_probability × (基础频率 × 倍率)
 - 状态文件升级为 `version=2`，旧的单状态文件会自动被当作「群聊共用」那份，
   **数据不丢**。
 
+### 别让它一分钟问八遍：两个节流
+
+多份状态意味着多个模型调用点。如果每一份都各自问「在干嘛」，一轮里就会把调用
+打成一串（群里问一次、每份私聊各问一次）。
+
+| 配置 | 默认 | 作用 |
+| --- | --- | --- |
+| `activity_llm.min_interval_seconds` | `600` | **单份状态**的间隔：这一份两次决策之间至少隔这么久 |
+| `activity_llm.global_min_interval_seconds` | `600` | **所有会话合计**的间隔：不管有几份状态，整个插件这么久最多问一次 |
+
+配合「最久没问过的那份排最前面」的轮转，各份状态会依次拿到机会，不会出现
+「永远只有群聊在更新、私聊一直不动」。把全局间隔填 `0` 就关掉这道闸。
+
+> **v2.0.28 修了一个 bug**：`active_hours` 那条优化之前**完全没生效**——代码拿状态键
+> （`private:xxx`）去查会话表（会话表是按 umo 存的），字段名还写错成 `last_user_at`，
+> 于是「最近说过话的时间」恒为 0，每份私聊都被当成活跃，每轮都在问模型。
+> 现在查的是正确的 `last_user_message_at`，40 小时没说话的私聊不会再烧钱。
+
 ---
 
 ## 睡觉时段的规则（重要）
@@ -446,6 +464,8 @@ data/plugin_data/astrbot_plugin_lifefrequency/state.json
 | `proactive.enabled_private` | `false` | **私聊**主动开口（与群聊互相独立） |
 | `economy.enabled` | `true` | 经济维度（单价默认按常见价位预填，请改成你自己的） |
 | `activity_llm.provider_id` | 空 | 活动决策用哪个模型（下拉选，留空=跟随当前会话） |
+| `activity_llm.min_interval_seconds` | `600` | **单份状态**两次问模型的最小间隔 |
+| `activity_llm.global_min_interval_seconds` | `600` | **所有会话合计**的最小间隔，防止多份私聊把调用打成一串。填 0 关闭 |
 | `proactive.provider_id` | 空 | 主动开口用哪个模型（下拉选，留空=跟随当前会话） |
 | `proactive.summary_turns` | 25 | 先用小模型总结最近几轮对话（一轮=一问一答）。填 0 关闭总结 |
 | `proactive.summary_provider_id` | 空 | 总结用的模型，建议选便宜的小模型。**留空就不总结**，不会偷偷多花一次钱 |
@@ -521,6 +541,21 @@ data/plugin_data/astrbot_plugin_lifefrequency/state.json
 
 ---
 
+## 开发与测试
+
+`core/` 里是**纯模拟层**：不碰网络、不碰数据库、不依赖 AstrBot，可以直接测。
+`main.py` 只是把它接到 AstrBot 上的薄适配层。
+
+```bash
+cd astrbot_plugin_lifefrequency
+python -m pytest tests -q
+```
+
+覆盖：活动决策与强制层、作息班表、倍率因子、事件素材、回复闸门、经济折算、
+主动开口、配置接线。测试不需要安装 AstrBot。
+
+---
+
 ## 许可
 
-本项目整体遵循 AGPLv3 协议，包含源自 orge-8 的 MIT 协议代码。原始设计与实现 © orge-8（[life-frequency](https://github.com/orge-8/life-frequency)）。
+MIT，见 `LICENSE`。原始设计与实现 © orge-8（[life-frequency](https://github.com/orge-8/life-frequency)）。

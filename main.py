@@ -141,6 +141,9 @@ class LifeFrequencyPlugin(Star):
 
         self.rng = random.Random()
         self._last_activity_skip_log = 0.0
+        self._last_activity_call_at = 0.0
+        """全局最近一次调活动模型的时刻。见 ``activity_llm.global_min_interval_seconds``：
+        所有会话合计的最小间隔，防止「每份状态各问一次」把调用打成一串。"""
         self._economy_snapshot: E.EconomySnapshot | None = E.unavailable("尚未取数")
         self._last_economy_refresh = 0.0
         self.economy_thresholds = CA.economy_thresholds(self.conf)
@@ -488,27 +491,71 @@ class LifeFrequencyPlugin(Star):
                     logger.exception(f"[{PLUGIN_NAME}] 推进状态 {key} 时出错，跳过")
             self._save_state()
 
+    def _last_user_at_by_state_key(self) -> dict[str, float]:
+        """每份状态「对方最近一次说话」的时间。
+
+        会话记录是按 **umo** 存的（``last_user_message_at``），而状态键是
+        ``private:<uid>`` / ``__group__``——两套命名不同，必须在这里换算。
+        （v2.0.0 曾直接用状态键去查会话表、且字段名写成 ``last_user_at``，
+        结果恒为 0，导致「只推进活跃私聊」形同虚设：每份私聊每轮都在问模型。）
+        """
+
+        seen: dict[str, float] = {}
+        for umo, record in self._sessions().items():
+            if not isinstance(record, Mapping):
+                continue
+            try:
+                stamp = float(record.get("last_user_message_at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if stamp <= 0:
+                continue
+            is_group = self._umo_is_group(umo)
+            key = self._state_key_for_umo(
+                umo,
+                is_group=is_group,
+                user_id="" if is_group else (self._user_id_of(umo) or umo),
+            )
+            if stamp > seen.get(key, 0.0):
+                seen[key] = stamp
+        return seen
+
     def _tickable_state_keys(self, now: float) -> list[str]:
         """这一轮该推进哪些状态：群聊那份 + 活跃的私聊。
 
         「活跃」的判据是 ``proactive.active_hours``（默认 24 小时）内说过话——
-        没人会聊的会话不必每 10 分钟花一次 token 问她"在干嘛"。
+        没人会聊的会话不必每隔几分钟花一次 token 问她"在干嘛"。
 
         开关也按边生效：群聊关了就不停群聊那份（它反正没人看），私聊仍照常推进；
         只开一边时循环也照跑——见 ``_any_enabled``。
+
+        返回的键按「最久没问过模型」排序：配合 ``activity_llm.global_min_interval_seconds``
+        的全局节流，这样每轮拿到机会的是轮转到的那个，而不是永远列表第一份。
         """
 
-        keys = [REG.GROUP_STATE_KEY] if self.plugin_enabled else []
-        if not self.plugin_enabled_private:
-            return keys
-        window = max(1, int(CA.integer(CA.section(self.conf, "proactive"), "active_hours", 24)))
-        cutoff = now - window * 3600
-        for key, state in self._registry.private_items():
-            session = self._sessions().get(key) or {}
-            last_seen = float(session.get("last_user_at") or 0.0)
-            if last_seen >= cutoff or last_seen <= 0:
+        keys: list[str] = []
+        if self.plugin_enabled:
+            keys.append(REG.GROUP_STATE_KEY)
+        if self.plugin_enabled_private:
+            window = max(
+                1, int(CA.integer(CA.section(self.conf, "proactive"), "active_hours", 24))
+            )
+            cutoff = now - window * 3600
+            seen = self._last_user_at_by_state_key()
+            for key, _state in self._registry.private_items():
+                last_seen = seen.get(key, 0.0)
+                # 只有「明确很久没说过话」才跳过；从来没有记录（0）当作新会话照常推进。
+                if 0.0 < last_seen < cutoff:
+                    continue
                 keys.append(key)
+        keys.sort(key=self._last_asked_at_of)
         return keys
+
+    def _last_asked_at_of(self, key: str) -> float:
+        """这份状态上次问模型是什么时候（排序用的稳定小键）。"""
+
+        state = self._registry.get(key)
+        return float(getattr(state, "llm_last_success_at", 0.0) or 0.0)
 
     async def _tick_one(self, key: str, now: float) -> None:
         """推进指定的那份状态。"""
@@ -602,7 +649,22 @@ class LifeFrequencyPlugin(Star):
         if float(self.state.llm_cooldown_until or 0.0) > now:
             return None
 
+        # 全局节流：所有会话**合计**的最小间隔。上面那条是「同一份状态」的间隔，
+        # 多了几份私聊之后，一轮 tick 里它们会依次各问一次，调用被拉成一串。
+        # 这里再压一道：整轮里最多只放行一份。配合 ``_tickable_state_keys`` 的
+        # 「最久没问过的排前面」，各份状态自然轮转，不会永远只有同一份能问。
+        global_interval = max(0, CA.integer(llm_sec, "global_min_interval_seconds", 600))
+        if (
+            global_interval > 0
+            and self._last_activity_call_at > 0
+            and (now - self._last_activity_call_at) < global_interval
+        ):
+            return None
+
         prompt = self._build_activity_prompt(now)
+        # 在真正调用之前就打点：失败也算「占用了这个时间窗」，否则模型一挂就会
+        # 每轮重试，反而把调用次数放大（这正是要防的行为）。
+        self._last_activity_call_at = now
         try:
             text = await self._call_activity_model(prompt, llm_sec)
         except asyncio.CancelledError:
