@@ -6,7 +6,8 @@
 
 > 移植自 MaiBot 插件 [orge-8/life-frequency](https://github.com/orge-8/life-frequency)，
 > 保留原版全部行为语义与配置项，改用 AstrBot 的事件管线与数据存储实现。原作者
-> **orge-8**，MIT 协议（见 `LICENSE`）。
+> **orge-8**（原项目为 MIT 协议）。本插件按 AstrBot 生态惯例以 **AGPL-3.0** 授权，
+> 见 `LICENSE`。
 
 ---
 
@@ -558,4 +559,6 @@ python -m pytest tests -q
 
 ## 许可
 
-MIT，见 `LICENSE`。原始设计与实现 © orge-8（[life-frequency](https://github.com/orge-8/life-frequency)）。
+**AGPL-3.0**，见 `LICENSE`（AstrBot 插件生态的默认授权方式）。
+原始设计与实现 © orge-8（[life-frequency](https://github.com/orge-8/life-frequency)，MIT 协议，
+原文保留在 `MIT License by orge-8.txt`）。
